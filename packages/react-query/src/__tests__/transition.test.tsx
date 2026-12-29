@@ -3,6 +3,7 @@ import {
   QueryClient,
   keepPreviousData,
   useQuery,
+  useSuspenseQueries,
   useSuspenseQuery,
 } from '@tanstack/react-query'
 import { act, fireEvent } from '@testing-library/react'
@@ -375,5 +376,50 @@ describe('react transitions', () => {
 
     await act(() => vi.advanceTimersByTimeAsync(11))
     expect(placeholderQueryFn).toHaveBeenCalledWith(1)
+  })
+
+  it('should wait for the data of every suspense query when the first one settles during the render', async () => {
+    const key = createKey()
+    const states: Array<string> = []
+
+    function Results() {
+      const [fast, slow] = useSuspenseQueries({
+        queries: [
+          {
+            queryKey: [key, 'fast'],
+            queryFn: () => Promise.resolve('fast'),
+          },
+          {
+            queryKey: [key, 'slow'],
+            queryFn: () => sleep(10).then(() => 'slow'),
+          },
+        ],
+      })
+      states.push(`${fast.data}, ${slow.data}`)
+
+      return <div>{states.at(-1)}</div>
+    }
+
+    function Page() {
+      const [isOpen, setIsOpen] = React.useState(false)
+
+      return (
+        <>
+          <button onClick={() => startTransition(() => setIsOpen(true))}>
+            open
+          </button>
+          {isOpen ? <Results /> : null}
+        </>
+      )
+    }
+
+    const rendered = await renderWithSuspense(queryClient, <Page />)
+    await act(() =>
+      fireEvent.click(rendered.getByRole('button', { name: 'open' })),
+    )
+    await act(() => vi.advanceTimersByTimeAsync(11))
+
+    expect(rendered.getByText('fast, slow')).toBeInTheDocument()
+    expect(new Set(states)).toStrictEqual(new Set(['fast, slow']))
   })
 })

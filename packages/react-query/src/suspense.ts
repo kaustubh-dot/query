@@ -1,169 +1,148 @@
-import { QueryObserver, fetchOptimistic } from '@tanstack/query-core'
-import { use } from 'react'
+import { noop } from '@tanstack/query-core'
+import * as React from 'react'
+import { QueryErrorResetBoundaryContext } from './QueryErrorResetBoundary'
 import type {
-  DefaultError,
   DefaultedQueryObserverOptions,
   Query,
   QueryClient,
-  QueryKey,
   QueryObserverResult,
 } from '@tanstack/query-core'
 import type { QueryErrorResetBoundaryState } from './QueryErrorResetBoundary'
+import type { AnyUseBaseQueryOptions } from './types'
 
 type SuspenseOptions = DefaultedQueryObserverOptions<any, any, any, any, any>
 type SuspenseResult = QueryObserverResult<any, any>
-type SnapshotReader<T> = { getSnapshot: () => T }
 
-const suspensePromiseCache = new WeakMap<
-  Query<any, any, any, any>,
-  { fetchPromise: Promise<unknown>; promise: Promise<void> }
->()
+/** React reads `status` to see without waiting whether a promise has settled. */
+type SuspensePromise = Promise<void> & { status?: string }
 
-/**
- * Uses the nearest error boundary when the query has no data to show.
- * @param _error - The query error.
- * @param query - The query that failed.
- * @returns Whether the query has no data.
- */
-export const defaultThrowOnError = <
-  TQueryFnData = unknown,
-  TError = DefaultError,
-  TData = TQueryFnData,
-  TQueryKey extends QueryKey = QueryKey,
->(
-  _error: TError,
-  query: Query<TQueryFnData, TError, TData, TQueryKey>,
-) => query.state.data === undefined
+/** The query keeps the promise for all components that wait for its data. */
+type SuspenseQuery = Query<any, any, any, any> & {
+  suspensePromise?: SuspensePromise
+}
 
 /**
- * Raises `staleTime` and a numeric `gcTime` to at least 1000ms when `suspense` is enabled, so a
- * component that remounts after suspending doesn't refetch right away or find the query garbage
- * collected. A `'static'` `staleTime` is kept as is. Mutates the options.
- * @param defaultedOptions - The defaulted query options to adjust.
+ * Defaults the options of a query for a hook that uses Suspense. Raises `staleTime` and a numeric
+ * `gcTime` to at least 1000ms, so a component that remounts after suspending doesn't refetch right
+ * away or find the query garbage collected. A `'static'` `staleTime` is kept as is.
+ * @param options - The options passed to the calling hook.
+ * @param client - The client that owns the query.
+ * @returns The defaulted options.
  */
-export const prepareSuspenseOptions = (defaultedOptions: SuspenseOptions) => {
-  const MIN_SUSPENSE_TIME_MS = 1000
-  const { staleTime, gcTime } = defaultedOptions
+export const getSuspenseOptions = <TOptions extends AnyUseBaseQueryOptions>(
+  options: TOptions,
+  client: QueryClient,
+): TOptions => {
+  // Keeps `'static'` and `undefined`, because comparing them with a number is always false.
+  const atLeastOneSecond = <T>(time: T): T =>
+    (typeof time === 'function'
+      ? (query: Query) => atLeastOneSecond(time(query) ?? 0)
+      : (time as number) < 1000
+        ? 1000
+        : time) as T
 
-  const clamp = (value: number | 'static' | undefined) =>
-    value === 'static' ? value : Math.max(value ?? 0, MIN_SUSPENSE_TIME_MS)
+  const defaultedOptions: SuspenseOptions = client.defaultQueryOptions({
+    ...options,
+    enabled: true,
+    throwOnError: false,
+  })
 
-  defaultedOptions.staleTime =
-    typeof staleTime === 'function'
-      ? (query) => clamp(staleTime(query))
-      : clamp(staleTime)
-
-  if (gcTime !== undefined) {
-    defaultedOptions.gcTime = Math.max(gcTime, MIN_SUSPENSE_TIME_MS)
-  }
+  defaultedOptions.gcTime = atLeastOneSecond(defaultedOptions.gcTime)
+  defaultedOptions.staleTime = atLeastOneSecond(defaultedOptions.staleTime ?? 0)
+  return defaultedOptions as TOptions
 }
 
 /**
  * Fetches a query that has nothing to show yet or shows placeholder data. A fetch that was started
- * by an earlier render is reused.
+ * by an earlier render is reused. A query that failed is only fetched again after the error boundary
+ * has been reset.
  * @param result - The result for this render.
  * @param defaultedOptions - The options of the query.
  * @param client - The client that owns the query.
  * @param errorResetBoundary - The state of the nearest `QueryErrorResetBoundary`.
- * @param observer - The observer that starts the fetch. By default, a new one is created.
- * @returns A promise to suspend on until the fetch settles, or `undefined` if there is data to show.
+ * @returns A promise for `use` that ends when there is data or the fetch settles, or `undefined` if there
+ * was nothing to wait for.
+ * @throws {Error} The query error if there is no data to show and the error boundary hasn't been reset.
  */
 export function getSuspensePromise(
   result: SuspenseResult,
   defaultedOptions: SuspenseOptions,
   client: QueryClient,
   errorResetBoundary: QueryErrorResetBoundaryState,
-  observer?: QueryObserver<any, any, any, any, any>,
-): Promise<void> | undefined {
-  const query = client.getQueryCache().build(client, defaultedOptions)
-  const suspend =
-    result.isPending ||
-    (query.state.status === 'error' && errorResetBoundary.isReset)
+): SuspensePromise | undefined {
+  const queryCache = client.getQueryCache()
+  const query: SuspenseQuery = queryCache.build(client, defaultedOptions)
+  let promise = query.suspensePromise
+  const isSettled = promise?.status === 'fulfilled'
 
-  if (!suspend && !(result.isFetching && result.isPlaceholderData)) {
-    return undefined
-  }
-
-  let entry = suspensePromiseCache.get(query)
-  if (!entry) {
-    const fetchPromise = fetchOptimistic(
-      client,
-      observer || new QueryObserver(client, defaultedOptions),
-      defaultedOptions,
-    )
-    const settle = () => {
-      suspensePromiseCache.delete(query)
+  if (query.state.data !== undefined) {
+    if (result.isError && result.data === undefined) {
+      // `select` failed. A reset doesn't help here, because it only lets the query fetch again.
+      throw result.error
     }
-    // Retry the render when the fetch settles, even on failure.
-    entry = { fetchPromise, promise: fetchPromise.then(settle, settle) }
-    suspensePromiseCache.set(query, entry)
+  } else if (query.state.status === 'error' && !errorResetBoundary.isReset) {
+    throw query.state.error
+  } else if (result.isEnabled) {
+    if (result.data === undefined) {
+      if (!promise || isSettled) {
+        // Retry the render when there is data or the fetch settles, even on failure.
+        promise = new Promise<void>((resolve) => {
+          const unsubscribe = queryCache.subscribe(() => {
+            if (query.state.data !== undefined) {
+              resolve()
+            }
+          })
+          query
+            .fetch(defaultedOptions)
+            .catch(noop)
+            .then(unsubscribe)
+            .then(resolve)
+        }).then(() => {
+          promise!.status = 'fulfilled'
+        })
+        query.suspensePromise = promise
+      }
+      query.promise?.catch(() => {
+        errorResetBoundary.isReset = false
+      })
+      return promise
+    }
+    if (result.isFetching) {
+      // The hook returns placeholder data. Its render may never be committed, so fetch now.
+      query.fetch(defaultedOptions).catch(noop)
+    }
   }
 
-  entry.fetchPromise.catch(() => {
-    errorResetBoundary.isReset = false
-  })
-  return suspend ? entry.promise : undefined
+  // When React repeats a suspended render, it matches the calls of `use` by their order. Without a
+  // call for this settled promise, the next query would get it and render without data.
+  return isSettled ? promise : undefined
 }
 
-const useReadSuspenseQuery = (
-  reader: SnapshotReader<SuspenseResult>,
-  defaultedOptions: SuspenseOptions,
+/**
+ * Suspends or throws until every query has data.
+ * @param results - The results of the queries.
+ * @param queries - The options of the queries.
+ * @param client - The client that owns the queries.
+ */
+export const useReadSuspense = (
+  results: Array<SuspenseResult>,
+  queries: Array<SuspenseOptions>,
   client: QueryClient,
-  errorResetBoundary: QueryErrorResetBoundaryState,
-  observer: QueryObserver<any, any, any, any, any>,
 ) => {
-  const promise = getSuspensePromise(
-    reader.getSnapshot(),
-    defaultedOptions,
-    client,
-    errorResetBoundary,
-    observer,
+  const errorResetBoundary = React.use(QueryErrorResetBoundaryContext)
+  const promises = results.map((result, index) =>
+    getSuspensePromise(result, queries[index]!, client, errorResetBoundary),
   )
-  if (promise) {
-    use(promise)
-  }
-}
-
-const useReadSuspenseQueries = (
-  reader: SnapshotReader<Array<SuspenseResult>>,
-  defaultedQueries: Array<SuspenseOptions>,
-  client: QueryClient,
-  errorResetBoundary: QueryErrorResetBoundaryState,
-) => {
-  const promises = reader
-    .getSnapshot()
-    .map((result, index) =>
-      getSuspensePromise(
-        result,
-        defaultedQueries[index]!,
-        client,
-        errorResetBoundary,
-      ),
-    )
 
   // Start every fetch before calling use(), because use() suspends immediately.
   for (const promise of promises) {
-    if (promise) {
-      use(promise)
+    while (promise) {
+      React.use(promise as Promise<void>)
+      if (promise.status === 'fulfilled') {
+        break
+      }
+      // The fetch of an earlier try was cancelled. React matches the calls of `use` by their order, so
+      // that call returned for the old promise. The next one waits for the new promise.
     }
   }
-}
-
-const canFetchOnQueryChange = (query: Query<any, any, any, any>) =>
-  query.state.status !== 'error'
-
-/** Supplies Suspense behavior for one query. */
-export const suspenseQueryPolicy = {
-  prepare: prepareSuspenseOptions,
-  canFetchOnQueryChange,
-  read: useReadSuspenseQuery,
-}
-
-/** Supplies Suspense behavior for parallel queries. */
-export const suspenseQueriesPolicy = {
-  prepare: prepareSuspenseOptions,
-  canFetchOnQueryChange,
-  read: useReadSuspenseQueries,
-  canCombine: (results: Array<SuspenseResult>) =>
-    results.every((result) => result.data !== undefined),
 }
